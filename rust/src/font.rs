@@ -136,26 +136,6 @@ impl Fonts {
         text.chars().filter_map(|c| self.glyph(c, size)).map(|g| g.advance).sum()
     }
 
-    /// Longest prefix that fits in max_px with ".." appended (single pass),
-    /// or the text itself if it already fits.
-    pub fn truncate(&self, text: &str, max_px: i32, size: Size) -> String {
-        let ell = self.width("..", size);
-        let (mut width, mut keep) = (0, 0);
-        for (i, c) in text.char_indices() {
-            if width + ell <= max_px {
-                keep = i;
-            }
-            if let Some(g) = self.glyph(c, size) {
-                width += g.advance;
-            }
-        }
-        if width <= max_px {
-            text.to_string()
-        } else {
-            format!("{}..", &text[..keep])
-        }
-    }
-
     pub fn ascent(&self, size: Size) -> i32 {
         self.face(size).size_metrics().map(|m| (m.ascender >> 6) as i32).unwrap_or(0)
     }

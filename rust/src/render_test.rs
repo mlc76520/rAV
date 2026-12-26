@@ -131,7 +131,6 @@ fn render_profile(profile: &'static Profile) {
     let mut snap = FrameSnapshot::new(profile.width, profile.bands.len());
     snap.track = Arc::new(NowPlaying {
         formatted_text: "03. Eikthyr Rides - Valheim OST (2021)".into(),
-        track_number: "3".into(),
         title: "Eikthyr Rides".into(),
         artist: "Valheim OST".into(),
         album: "Valheim".into(),
@@ -154,16 +153,16 @@ fn render_profile(profile: &'static Profile) {
         }
         save(profile, viz.name(), &left, &right);
         // A web radio: no duration, the progress bar hatches instead
-        if viz.name() == "Track Info" {
+        if matches!(viz.name(), "Track Info" | "Turntable") {
             let (elapsed, total) = (snap.elapsed_s, snap.total_s);
             (snap.elapsed_s, snap.total_s) = (754, 0);
             viz.render(&mut Frame { left: &mut left, right: &mut right, fonts: &fonts }, &snap);
-            save(profile, "Track Info stream", &left, &right);
+            save(profile, &format!("{} stream", viz.name()), &left, &right);
             (snap.elapsed_s, snap.total_s) = (elapsed, total);
             // A phone streaming over Bluetooth
             snap.bt_streaming = true;
             viz.render(&mut Frame { left: &mut left, right: &mut right, fonts: &fonts }, &snap);
-            save(profile, "Track Info bluetooth", &left, &right);
+            save(profile, &format!("{} bluetooth", viz.name()), &left, &right);
             snap.bt_streaming = false;
         }
     }

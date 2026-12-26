@@ -4,6 +4,7 @@ mod pointcloud;
 mod spectrum;
 mod terrain;
 mod trackinfo;
+mod turntable;
 mod vu;
 mod waveform;
 mod xxl;
@@ -34,6 +35,7 @@ pub fn all(mpd: Arc<MpdClient>) -> Vec<Box<dyn Viz>> {
         Box::new(xxl::SpectrumXxl::new()),
         Box::new(xxl::Poitrine::default()),
         Box::new(trackinfo::TrackInfo::new()),
+        Box::new(turntable::Turntable::new()),
         Box::new(PlaylistEditor::new(mpd, &EDITOR)),
     ]
 }

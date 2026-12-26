@@ -11,7 +11,6 @@ pub const BANDS_SMALL: usize = 7;
 #[derive(Clone)]
 pub struct NowPlaying {
     pub formatted_text: String,
-    pub track_number: String, // queue position + 1 (MPD), empty for a radio
     pub title: String,
     pub artist: String, // empty when unknown
     pub album: String,  // empty when unknown; a radio's station
@@ -28,7 +27,6 @@ impl Default for NowPlaying {
     fn default() -> Self {
         Self {
             formatted_text: "Waiting for MPD...".into(),
-            track_number: String::new(),
             title: "No song playing".into(),
             artist: String::new(),
             album: String::new(),

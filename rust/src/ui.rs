@@ -1,6 +1,6 @@
 //! Drawing helpers shared by both panel families: ordered dithering, the
-//! volume bar, the progress bar, the source icons and the scrolling track
-//! title.
+//! volume bar, the progress bar, the source icons, the track details and the
+//! scrolling track title.
 
 use crate::display::Canvas;
 use crate::font::{Fonts, Size};
@@ -191,12 +191,6 @@ pub fn source_icon(cv: &mut Canvas, x: i32, y: i32, icon: SourceIcon, large: boo
     }
 }
 
-/// "mm:ss / mm:ss", or "mm:ss / LIVE" for a stream with no end.
-pub fn time_text(elapsed: u32, total: u32) -> String {
-    let total = if total > 0 { format!("{:02}:{:02}", total / 60, total % 60) } else { "LIVE".into() };
-    format!("{:02}:{:02} / {total}", elapsed / 60, elapsed % 60)
-}
-
 /// Look of the volume bar on one panel family.
 pub struct VolumeBar {
     pub w: i32,
@@ -257,88 +251,111 @@ impl VolumeBar {
     }
 }
 
-#[derive(PartialEq, Clone, Copy)]
-enum ScrollState {
-    WaitStart,
-    ScrollRight,
-    WaitEnd,
-    ScrollLeft,
-}
-
 /// Ping-pong text scroller: waits, scrolls to the end, waits, scrolls back.
-/// Text that fits is centred instead.
+/// Text that fits stays still. Every text of variable length goes through
+/// one, so that nothing is ever cut.
 pub struct TextScroller {
     size: Size,
     text: String,
-    width: Option<i32>,
-    pos: f32,
-    wait: f32,
-    state: ScrollState,
+    width: i32,
+    t: f32, // s, since the text was set
 }
 
 impl TextScroller {
     const SPEED: f32 = 25.0; // px/s
-    const WAIT: f32 = 2.0; // s
+    const WAIT: f32 = 2.0; // s, at each end
 
     pub fn new(size: Size) -> Self {
-        Self { size, text: String::new(), width: None, pos: 0.0, wait: 0.0, state: ScrollState::WaitStart }
+        Self { size, text: String::new(), width: 0, t: 0.0 }
     }
 
-    pub fn set_text(&mut self, text: &str) {
+    /// Pixels scrolled after `t` s, for a text `overflow` px too wide.
+    fn offset(t: f32, overflow: i32) -> i32 {
+        let travel = overflow as f32 / Self::SPEED;
+        let t = t % (2.0 * (Self::WAIT + travel));
+        let out = (t - Self::WAIT).clamp(0.0, travel);
+        let back = (t - 2.0 * Self::WAIT - travel).max(0.0);
+        ((out - back) * Self::SPEED) as i32
+    }
+
+    /// Moves on by dt (from the start if the text is new); returns how far
+    /// the text is scrolled in a column of w px.
+    fn advance(&mut self, fonts: &Fonts, text: &str, w: i32, dt: f32) -> i32 {
         if text != self.text {
-            *self = Self { text: text.to_string(), ..Self::new(self.size) };
+            *self = Self { text: text.to_string(), width: fonts.width(text, self.size), ..Self::new(self.size) };
         }
+        if self.width <= w {
+            return 0;
+        }
+        self.t += dt.clamp(0.0, 0.1);
+        Self::offset(self.t, self.width - w)
     }
 
-    /// Draws the text with its baseline at y, clipped to [x, x + w).
-    pub fn render(&mut self, cv: &mut Canvas, fonts: &Fonts, x: i32, baseline: i32, w: i32, dt: f32) {
-        if self.text.is_empty() {
-            return;
-        }
-        let dt = dt.clamp(0.0, 0.1);
-        let tw = *self.width.get_or_insert_with(|| fonts.width(&self.text, self.size));
-        let render_x = if tw <= w {
-            self.state = ScrollState::WaitStart;
-            self.pos = 0.0;
-            self.wait = 0.0;
-            x + (w - tw) / 2
-        } else {
-            let max_scroll = (tw - w) as f32;
-            match self.state {
-                ScrollState::WaitStart => {
-                    self.pos = 0.0;
-                    self.wait += dt;
-                    if self.wait >= Self::WAIT {
-                        self.wait = 0.0;
-                        self.state = ScrollState::ScrollRight;
-                    }
-                }
-                ScrollState::ScrollRight => {
-                    self.pos += Self::SPEED * dt;
-                    if self.pos >= max_scroll {
-                        self.pos = max_scroll;
-                        self.state = ScrollState::WaitEnd;
-                    }
-                }
-                ScrollState::WaitEnd => {
-                    self.wait += dt;
-                    if self.wait >= Self::WAIT {
-                        self.wait = 0.0;
-                        self.state = ScrollState::ScrollLeft;
-                    }
-                }
-                ScrollState::ScrollLeft => {
-                    self.pos -= Self::SPEED * dt;
-                    if self.pos <= 0.0 {
-                        self.pos = 0.0;
-                        self.state = ScrollState::WaitStart;
-                    }
-                }
-            }
-            x - self.pos as i32
-        };
-        fonts.render(cv, &self.text, render_x, baseline, self.size, false, 15, Some((x, w)));
+    /// Draws the text with its baseline at y, clipped to [x, x + w): from
+    /// the left edge, or centred if it fits.
+    pub fn centered(&mut self, cv: &mut Canvas, fonts: &Fonts, text: &str, (x, y, w): (i32, i32, i32), dt: f32) {
+        let scrolled = self.advance(fonts, text, w, dt);
+        let left = x + (w - self.width).max(0) / 2 - scrolled;
+        fonts.render(cv, text, left, y, self.size, false, 15, Some((x, w)));
     }
+
+    /// Same, always from the left edge. `invert`: dark on a lit bar.
+    pub fn line(&mut self, cv: &mut Canvas, fonts: &Fonts, text: &str, (x, y, w): (i32, i32, i32),
+                invert: bool, level: u8, dt: f32) {
+        let left = x - self.advance(fonts, text, w, dt);
+        fonts.render(cv, text, left, y, self.size, invert, level, Some((x, w)));
+    }
+}
+
+/// What is playing, as Track Info and Turntable show it.
+pub struct Source {
+    pub icon: SourceIcon,
+    pub name: &'static str,
+    /// A stream with no end (web radio).
+    pub live: bool,
+}
+
+impl Source {
+    pub fn of(snap: &FrameSnapshot) -> Self {
+        if snap.bt_streaming {
+            Self { icon: SourceIcon::Bluetooth, name: "Bluetooth", live: false }
+        } else if snap.total_s == 0 && !snap.track.format.is_empty() {
+            Self { icon: SourceIcon::Radio, name: "Web radio", live: true }
+        } else {
+            Self { icon: SourceIcon::Disc, name: "Library", live: false }
+        }
+    }
+}
+
+/// The title alone; a phone may not have sent one yet.
+pub fn title(snap: &FrameSnapshot) -> &str {
+    if snap.track.title.is_empty() { &snap.track.formatted_text } else { &snap.track.title }
+}
+
+/// "44kHz 16bit": MPD's format without the channels.
+pub fn format_text(snap: &FrameSnapshot) -> String {
+    let f = &snap.track.format;
+    f.strip_suffix("/2ch").unwrap_or(f).replace('/', " ")
+}
+
+/// "mm:ss", or "h:mm:ss" from 100 minutes up (radios).
+pub fn clock(s: u32) -> String {
+    if s < 6000 { format!("{:02}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
+}
+
+/// "Album (year)", either part being optional.
+pub fn album_text(snap: &FrameSnapshot) -> String {
+    let t = &snap.track;
+    match (t.album.is_empty(), t.date.is_empty()) {
+        (false, false) => format!("{} ({})", t.album, t.date),
+        (true, false) => t.date.clone(),
+        _ => t.album.clone(),
+    }
+}
+
+/// Text ending at the right edge of the panel.
+pub fn draw_right(cv: &mut Canvas, fonts: &Fonts, baseline: i32, text: &str, size: Size, level: u8) {
+    fonts.draw(cv, cv.width() - fonts.width(text, size), baseline, text, size, level);
 }
 
 /// The track title scrolling across the top of each panel.
@@ -370,7 +387,24 @@ impl Titles {
         }
         let s = if left { &mut self.left } else { &mut self.right };
         let baseline = if self.top_aligned { y + fonts.ascent(s.size) } else { y };
-        s.set_text(text);
-        s.render(cv, fonts, 0, baseline, cv.width(), snap.dt);
+        s.centered(cv, fonts, text, (0, baseline, cv.width()), snap.dt);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroller_waits_at_both_ends() {
+        let at = |t| TextScroller::offset(t, 50); // 2 s of travel each way
+        assert_eq!([at(0.0), at(1.9), at(3.0), at(4.0), at(5.9)], [0, 0, 25, 50, 50]);
+        assert_eq!([at(7.0), at(8.0), at(9.9), at(11.0)], [25, 0, 0, 25]);
+    }
+
+    #[test]
+    fn clock_switches_to_hours_past_100_minutes() {
+        assert_eq!((clock(83).as_str(), clock(5999).as_str()), ("01:23", "99:59"));
+        assert_eq!((clock(6000).as_str(), clock(36_061).as_str()), ("1:40:00", "10:01:01"));
     }
 }

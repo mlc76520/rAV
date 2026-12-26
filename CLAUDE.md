@@ -27,7 +27,7 @@ par git, qui décrit l'installation réelle (boîtiers, serveur, réglages locau
   - `src/profile.rs` : les deux profils d'écran (SSD1309, SSD1322) et leur chargement ;
   - `src/app.rs` et `main.rs` : démarrage, commandes, boucle principale, animation CRT, veille, extinction ;
   - `src/display/` : le `Canvas` commun en niveaux 0 à 15 et les pilotes `ssd1309.rs` et `ssd1322.rs` ;
-  - `src/viz/` : le trait `Viz` et l'éditeur de playlist commun (`editor.rs`, une `Layout` par écran : deux menus : Library sur le bouton de la molette (Queue / Artists / Albums / Folders / Playlists / Update database) et Settings sur l'appui long d'1 s sur PLAY (Network / Bluetooth / Restart / Power off, ces deux derniers avec confirmation) ; pile d'écrans dont chaque ligne porte son action, toujours rouverte sur le menu demandé), puis les familles `ssd1309/` (les 6 de rAV) et `ssd1322/` (14, dont 2 cachées) ;
+  - `src/viz/` : le trait `Viz` et l'éditeur de playlist commun (`editor.rs`, une `Layout` par écran : deux menus : Library sur le bouton de la molette (Queue / Artists / Albums / Folders / Playlists / Update database) et Settings sur l'appui long d'1 s sur PLAY (Network / Bluetooth / Restart / Power off, ces deux derniers avec confirmation) ; pile d'écrans dont chaque ligne porte son action, toujours rouverte sur le menu demandé), puis les familles `ssd1309/` (7) et `ssd1322/` (15, dont 2 cachées) ;
   - `src/audio.rs` et `bands.rs` : capture PipeWire, FFT et tables de bandes ;
   - `src/system.rs` : nom d'hôte, interfaces réseau (getifaddrs) et Wi-Fi (`nmcli`, facultatif) pour le menu Settings ;
   - `src/mpd.rs`, `bluetooth.rs` (zbus, y compris `Powered`/`Discoverable` de l'adaptateur), `font.rs` (FreeType), `ui.rs`, `transition.rs`, `hw.rs` (gpiocdev, spidev) et `rotary.rs` ;
@@ -122,6 +122,7 @@ par git, qui décrit l'installation réelle (boîtiers, serveur, réglages locau
 - **Synchro son/image** : le monitor PipeWire précède les enceintes d'environ un tampon de sortie, mesuré en direct dans `/proc/asound`. Les fenêtres FFT sont centrées sur l'échantillon qui sera audible quand l'image s'affichera, et se replient sur les échantillons les plus récents quand l'avance manque.
 - **FFT** : une FFT complexe pour gauche et droite à la fois, en trois tailles (basse selon le profil, médiums 2048, aigus 512).
 - **Lissage** : montée par `integral_factor`, descente par la « gravité » (`gravity_factor`). **L'utilisateur tient à la gravité.** Si un décalage son/image subsiste, la prochaine piste est d'accélérer la montée seulement.
+- **Textes trop longs : ils défilent, on ne les coupe jamais** (demande de l'utilisateur, valable sur les deux écrans et dans les menus). Tout texte de longueur variable passe par un `ui::TextScroller` (`line` calé à gauche, `centered` pour le bandeau).
 
 ## Historique
 
@@ -142,6 +143,10 @@ par git, qui décrit l'installation réelle (boîtiers, serveur, réglages locau
 - **2026-11-16** : 2.0.13, les commandes de l'éditeur (Play, Add, Update database) passent par un thread de travail et affichent leur vrai résultat (« Failed ! », « MPD error ») ; Play ajoute la collection avant de retirer l'ancienne file ; une extinction ou un redémarrage refusé rallume les écrans avec un message ; premiers tests unitaires (`cargo test --release`).
 - **2026-12-26** : 2.0.14, boutons et molette envoient leurs commandes MPD par un thread de travail (`mpd-commands`, commande abandonnée après 1 s d'attente ; le volume obtenu revient par `take_new_volume`) ; boutons lus toutes les 20 ms en veille ; conversion d'image du SSD1309 sans branche ; signaux D-Bus filtrés sur `org.bluez`.
 - **2026-12-26** : 2.0.15, radios : « Artiste - Titre » du flux (tag `Title`, rempli par MPD depuis les métadonnées ICY) séparé en titre et artiste, sans numéro de piste ; sans titre, nom de la station (`Name`, sinon playlist chargée, sinon serveur : `station_name` dans `mpd.rs`).
+- **2026-12-26** : 2.0.16, SSD1322 : Track Info redessiné (détails hiérarchisés à gauche ; à droite un cadran avec le temps, l'anneau de progression et le spectre circulaire) et nouvelle visualisation Turntable (vinyle dont le bras suit le morceau, antenne pour une radio).
+- **2026-12-26** : 2.0.17, les mêmes Track Info (cadran ovale) et Turntable pour le SSD1309, dessinés pour le 128×64 monochrome ; textes communs aux deux familles dans `ui.rs` (`Source`, `clock`, `scroll_from`…).
+- **2026-12-26** : 2.0.18, cadran retiré du SSD1309 (**l'utilisateur l'a jugé mauvais en monochrome, ne pas le remettre**) : Track Info y garde les nouveaux textes, avec temps et barre de progression à gauche et le spectre miroir 64 bandes à droite.
+- **2026-12-26** : 2.0.19, tout texte trop long défile, sur les deux familles et dans les menus ; `Fonts::truncate` retiré.
 
 ## Non vérifié ou à faire
 

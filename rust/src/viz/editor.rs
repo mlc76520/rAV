@@ -17,6 +17,7 @@ use crate::font::{Fonts, Size};
 use crate::mpd::{self, Collection, Entry, MpdClient, TrackInfo};
 use crate::snapshot::FrameSnapshot;
 use crate::system;
+use crate::ui::TextScroller;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -295,11 +296,26 @@ pub struct PlaylistEditor {
     /// worked, and when it started. Input waits for it.
     acting: Option<(Receiver<bool>, &'static str, Instant)>,
     feedback: Option<(&'static str, Instant)>,
+    // Texts too long for their place scroll: one scroller per visible row
+    row_texts: Vec<TextScroller>,
+    header_text: TextScroller,
+    info_texts: [TextScroller; 2], // title, artist
 }
 
 impl PlaylistEditor {
     pub fn new(mpd: Arc<MpdClient>, layout: &'static Layout) -> Self {
-        let mut ed = Self { mpd, layout, screens: Vec::new(), loading: None, acting: None, feedback: None };
+        let text = || TextScroller::new(layout.size);
+        let mut ed = Self {
+            mpd,
+            layout,
+            screens: Vec::new(),
+            loading: None,
+            acting: None,
+            feedback: None,
+            row_texts: (0..layout.visible_lines).map(|_| text()).collect(),
+            header_text: text(),
+            info_texts: [text(), text()],
+        };
         ed.open_library();
         ed
     }
@@ -473,17 +489,13 @@ impl PlaylistEditor {
         Outcome::Stay
     }
 
-    fn row(&self, cv: &mut Canvas, fonts: &Fonts, row: usize, label: &str, selected: bool) {
-        let l = self.layout;
+    fn row(l: &Layout, text: &mut TextScroller, cv: &mut Canvas, fonts: &Fonts, row: usize, label: &str, selected: bool, dt: f32) {
         let y = l.list_y0 + row as i32 * l.line_h;
-        let text = fonts.truncate(label, l.row_text_w, l.size);
         if selected {
             let (dy, h, w) = l.selection;
             cv.rect(0, y - dy, w, h, true, 15);
-            fonts.render(cv, &text, 2, y, l.size, true, 15, None); // dark on light
-        } else {
-            fonts.draw(cv, 2, y, &text, l.size, 15);
         }
+        text.line(cv, fonts, label, (2, y, l.row_text_w), selected, 15, dt); // selected: dark on light
     }
 
     fn scrollbar(&self, cv: &mut Canvas, total: usize, offset: usize) {
@@ -500,13 +512,12 @@ impl PlaylistEditor {
         cv.rect(x + 1 - l.scrollbar_w, ty, l.scrollbar_w, thumb, true, 15);
     }
 
-    fn header(&self, cv: &mut Canvas, fonts: &Fonts, text: &str) {
-        let l = self.layout;
-        fonts.draw(cv, 0, l.header_y, text, l.size, 15);
+    fn header(l: &Layout, text: &mut TextScroller, cv: &mut Canvas, fonts: &Fonts, title: &str, dt: f32) {
+        text.line(cv, fonts, title, (0, l.header_y, cv.width()), false, 15, dt);
         cv.line(0, l.header_y + 2, cv.width() - 1, l.header_y + 2, 15);
     }
 
-    fn render_browser(&mut self, cv: &mut Canvas, fonts: &Fonts) {
+    fn render_browser(&mut self, cv: &mut Canvas, fonts: &Fonts, dt: f32) {
         let l = self.layout;
         cv.clear();
         if self.feedback.is_some_and(|(_, ts)| ts.elapsed() > FEEDBACK_TIME) {
@@ -524,7 +535,7 @@ impl PlaylistEditor {
             return;
         }
         let screen = self.screens.last().expect("menu screen");
-        self.header(cv, fonts, &fonts.truncate(&screen.title, l.row_text_w - 2, l.size));
+        Self::header(l, &mut self.header_text, cv, fonts, &screen.title, dt);
         let message = |cv: &mut Canvas, (x, y): (i32, i32), text| fonts.draw(cv, x, y, text, l.size, 15);
         // A list refreshed in place stays up meanwhile
         if self.loading.is_some() && screen.rows.is_empty() {
@@ -537,17 +548,18 @@ impl PlaylistEditor {
         }
         let (scroll, cursor) = (screen.pos.scroll, screen.pos.cursor);
         for (i, row) in screen.rows.iter().enumerate().skip(scroll).take(l.visible_lines) {
-            self.row(cv, fonts, i - scroll, &row.label, i == cursor);
+            Self::row(l, &mut self.row_texts[i - scroll], cv, fonts, i - scroll, &row.label, i == cursor, dt);
         }
         self.scrollbar(cv, screen.rows.len(), scroll);
     }
 
-    fn render_info(&self, cv: &mut Canvas, fonts: &Fonts, snap: &FrameSnapshot) {
+    fn render_info(&mut self, cv: &mut Canvas, fonts: &Fonts, snap: &FrameSnapshot) {
         let l = self.layout;
         cv.clear();
         let w = cv.width() - 2;
-        fonts.draw(cv, 1, l.info_lines.0, &fonts.truncate(&snap.track.title, w, l.size), l.size, 15);
-        fonts.draw(cv, 1, l.info_lines.1, &fonts.truncate(&snap.track.artist, w, l.size), l.size, 15);
+        let [title, artist] = &mut self.info_texts;
+        title.line(cv, fonts, &snap.track.title, (1, l.info_lines.0, w), false, 15, snap.dt);
+        artist.line(cv, fonts, &snap.track.artist, (1, l.info_lines.1, w), false, 15, snap.dt);
         cv.line(0, l.info_rule_y, cv.width() - 1, l.info_rule_y, 15);
         let axis = l.spectrum_axis_y;
         for (i, (left, right)) in snap.spectrum_large_l.iter().zip(&snap.spectrum_large_r).enumerate() {
@@ -585,7 +597,7 @@ impl Viz for PlaylistEditor {
     }
     fn render(&mut self, f: &mut Frame, snap: &FrameSnapshot) {
         self.poll();
-        self.render_browser(f.left, f.fonts);
+        self.render_browser(f.left, f.fonts, snap.dt);
         self.render_info(f.right, f.fonts, snap);
     }
 }

@@ -3,6 +3,7 @@
 
 mod spectrum;
 mod trackinfo;
+mod turntable;
 mod vu;
 mod waveform;
 
@@ -21,6 +22,7 @@ pub fn all(mpd: Arc<MpdClient>) -> Vec<Box<dyn Viz>> {
         Box::new(spectrum::EmptySpectrum::default()),
         Box::new(waveform::Waveform::default()),
         Box::new(trackinfo::TrackInfo::new()),
+        Box::new(turntable::Turntable::new()),
         Box::new(PlaylistEditor::new(mpd, &EDITOR)),
     ]
 }

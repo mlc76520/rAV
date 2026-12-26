@@ -44,7 +44,8 @@ A Debian package sets up the whole stack: MPD, PipeWire, Bluetooth and the displ
 | **Spectrum** | 7-band filled bars with peak markers and frequency labels (63 Hz → 16 kHz) |
 | **Empty Spectrum** | Same 7 bands, outline-only style |
 | **Waveform** | Time-domain oscilloscope trace |
-| **Track Info** | Scrolling title, bitrate/format, elapsed/total time, progress bar, mini spectrum, plus a 64-band spectrum on the right panel |
+| **Track Info** | Source, format, title, artist, album (or station), time and progress bar, plus a 64-band mirrored spectrum on the right panel |
+| **Turntable** | A spinning record whose tone arm follows the track (a radio mast for streams), track details, and a mirrored spectrum with peaks on the right panel |
 | **Playlist Editor** | Menu: queue (jump to a song), artists, albums, folders, stored playlists, database update; play now or add to queue |
 
 <img src="img/20260420_102145.jpg" alt="VUmeter" width="300">
@@ -57,7 +58,7 @@ A Debian package sets up the whole stack: MPD, PipeWire, Bluetooth and the displ
 
 ### SSD1322 (240×128, 16 grey levels)
 
-VU Meter, VU Vintage (arc dial), VU Studio (segmented bargraph), Spectrum (dithered gradient bars), Spectrum LED, Spectrum HD (30 bars from 120 bands), Empty Spectrum, Waveform, Point Cloud (rotating 3D cloud), Terrain (3D spectral landscape), Track Info and the Playlist Editor, plus two hidden modes reached by holding VIZ.
+VU Meter, VU Vintage (arc dial), VU Studio (segmented bargraph), Spectrum (dithered gradient bars), Spectrum LED, Spectrum HD (30 bars from 120 bands), Empty Spectrum, Waveform, Point Cloud (rotating 3D cloud), Terrain (3D spectral landscape), Track Info (details, and a dial with the time inside a circular spectrum), Turntable (a record whose arm follows the track, or a radio mast for streams) and the Playlist Editor, plus two hidden modes reached by holding VIZ.
 
 A volume overlay is drawn over the current visualization whenever the rotary knob is turned.
 

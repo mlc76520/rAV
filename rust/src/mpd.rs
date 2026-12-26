@@ -399,14 +399,12 @@ impl MpdClient {
         let track = get(&song, "Pos").and_then(|p| p.parse::<u32>().ok()).unwrap_or(0) + 1;
 
         let mut text = format!("{track:02}. ");
-        let mut track_number = track.to_string();
         if is_stream(file) {
             // A radio: no track number, and its station as the album
             let station = station_name(&song, &st);
             (title, artist) = stream_title(&song, &station);
             album = if title == station { String::new() } else { station };
             text.clear();
-            track_number.clear();
         }
         text += &title;
         if !artist.is_empty() {
@@ -418,7 +416,6 @@ impl MpdClient {
 
         let mut np = NowPlaying {
             formatted_text: text,
-            track_number,
             title,
             artist,
             album,
