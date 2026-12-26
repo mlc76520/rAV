@@ -141,6 +141,7 @@ par git, qui décrit l'installation réelle (boîtiers, serveur, réglages locau
 - **2026-10-22** : 2.0.12, icône de la source sur Track Info : disque (bibliothèque), poste radio (flux sans fin) ou Bluetooth (`ui::source_icon`, 16×10 sur SSD1309, 32×20 en niveaux de gris sur SSD1322).
 - **2026-11-16** : 2.0.13, les commandes de l'éditeur (Play, Add, Update database) passent par un thread de travail et affichent leur vrai résultat (« Failed ! », « MPD error ») ; Play ajoute la collection avant de retirer l'ancienne file ; une extinction ou un redémarrage refusé rallume les écrans avec un message ; premiers tests unitaires (`cargo test --release`).
 - **2026-12-26** : 2.0.14, boutons et molette envoient leurs commandes MPD par un thread de travail (`mpd-commands`, commande abandonnée après 1 s d'attente ; le volume obtenu revient par `take_new_volume`) ; boutons lus toutes les 20 ms en veille ; conversion d'image du SSD1309 sans branche ; signaux D-Bus filtrés sur `org.bluez`.
+- **2026-12-26** : 2.0.15, radios : « Artiste - Titre » du flux (tag `Title`, rempli par MPD depuis les métadonnées ICY) séparé en titre et artiste, sans numéro de piste ; sans titre, nom de la station (`Name`, sinon playlist chargée, sinon serveur : `station_name` dans `mpd.rs`).
 
 ## Non vérifié ou à faire
 

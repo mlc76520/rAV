@@ -182,6 +182,42 @@ pub fn playlist_name(name: &str) -> &str {
     }
 }
 
+fn is_stream(file: &str) -> bool {
+    file.starts_with("http://") || file.starts_with("https://")
+}
+
+/// What to call the web radio `song`: the name it announces, unless that is
+/// only its file name; else the playlist it was loaded from; else its server.
+fn station_name(song: &Pairs, status: &Pairs) -> String {
+    let url = get(song, "file").unwrap_or("");
+    let name = get(song, "Name").unwrap_or("").trim();
+    if !name.is_empty() && name != basename(url) {
+        return name.to_string();
+    }
+    // With several songs queued, that playlist may not be this one's
+    let playlist = get(status, "lastloadedplaylist").filter(|p| !p.is_empty());
+    if let (Some(p), Some("1")) = (playlist, get(status, "playlistlength")) {
+        return playlist_name(p).to_string();
+    }
+    url.split('/').nth(2).unwrap_or(url).to_string()
+}
+
+/// Title and artist of a web radio. Stations send both in the title, as
+/// "Artist - Title"; one that sends none is shown by its name.
+fn stream_title(song: &Pairs, station: &str) -> (String, String) {
+    let title = get(song, "Title").unwrap_or("").trim();
+    if title.is_empty() || title == station {
+        return (station.to_string(), String::new());
+    }
+    if let Some(artist) = get(song, "Artist").filter(|a| !a.is_empty()) {
+        return (title.to_string(), artist.to_string());
+    }
+    match title.split_once(" - ").map(|(a, t)| (a.trim(), t.trim())) {
+        Some((artist, t)) if !artist.is_empty() && !t.is_empty() => (t.to_string(), artist.to_string()),
+        _ => (title.to_string(), String::new()),
+    }
+}
+
 /// Songs (file, then their tags), directories and playlist files from a
 /// listing.
 fn parse_entries(pairs: Pairs) -> Vec<Entry> {
@@ -351,17 +387,28 @@ impl MpdClient {
 
     fn full_update(&self, conn: &mut Conn) -> Result<()> {
         let song = conn.run("currentsong")?;
-        if get(&song, "file").is_none() {
+        let Some(file) = get(&song, "file") else {
             self.now_playing.set(NowPlaying { formatted_text: "No song playing".into(), ..Default::default() });
             return Ok(());
-        }
-        let title = get(&song, "Title").unwrap_or("Unknown Title").to_string();
-        let artist = get(&song, "Artist").unwrap_or("").to_string();
-        let album = get(&song, "Album").unwrap_or("").to_string();
+        };
+        let st = conn.run("status")?;
+        let mut title = get(&song, "Title").unwrap_or("Unknown Title").to_string();
+        let mut artist = get(&song, "Artist").unwrap_or("").to_string();
+        let mut album = get(&song, "Album").unwrap_or("").to_string();
         let date = get(&song, "Date").filter(|d| d.len() >= 4).map(|d| d[..4].to_string()).unwrap_or_default();
         let track = get(&song, "Pos").and_then(|p| p.parse::<u32>().ok()).unwrap_or(0) + 1;
 
-        let mut text = format!("{track:02}. {title}");
+        let mut text = format!("{track:02}. ");
+        let mut track_number = track.to_string();
+        if is_stream(file) {
+            // A radio: no track number, and its station as the album
+            let station = station_name(&song, &st);
+            (title, artist) = stream_title(&song, &station);
+            album = if title == station { String::new() } else { station };
+            text.clear();
+            track_number.clear();
+        }
+        text += &title;
         if !artist.is_empty() {
             text += &format!(" - {artist}");
         }
@@ -371,7 +418,7 @@ impl MpdClient {
 
         let mut np = NowPlaying {
             formatted_text: text,
-            track_number: track.to_string(),
+            track_number,
             title,
             artist,
             album,
@@ -379,7 +426,6 @@ impl MpdClient {
             format: "N/A".into(),
             ..Default::default()
         };
-        let st = conn.run("status")?;
         Self::apply_status(&mut np, &st);
         np.total_s = get(&st, "duration").and_then(|v| v.parse::<f64>().ok()).map(|d| d as u32)
             .or_else(|| get(&st, "time").and_then(|t| t.split_once(':')).and_then(|(_, d)| d.parse().ok()))
@@ -676,6 +722,31 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(seen, ["next", "status", "setvol 54", "previous"]);
         assert_eq!((mpd.take_new_volume(), mpd.take_new_volume()), (Some(54), None));
+    }
+
+    #[test]
+    fn stream_title_splits_artist_and_falls_back_to_the_station() {
+        let title = |t: &str| stream_title(&pairs(&[("Title", t)]), "My FM");
+        let both = |t: &str, a: &str| (t.to_string(), a.to_string());
+        assert_eq!(title("Nick Drake - Pink Moon"), both("Pink Moon", "Nick Drake"));
+        assert_eq!(title("Nick Drake - Pink Moon - Live"), both("Pink Moon - Live", "Nick Drake"));
+        assert_eq!(title("La Ritournelle"), both("La Ritournelle", ""));
+        assert_eq!(title(" - Jingle"), both("- Jingle", ""));
+        assert_eq!(title(" "), both("My FM", ""));
+        assert_eq!(stream_title(&pairs(&[]), "My FM"), both("My FM", ""));
+        let tagged = pairs(&[("Title", "One - Two"), ("Artist", "Three")]);
+        assert_eq!(stream_title(&tagged, "My FM"), both("One - Two", "Three"));
+    }
+
+    #[test]
+    fn station_name_prefers_a_real_name() {
+        let radio = |name: &str| pairs(&[("file", "http://radio.example/live/fip-midfi.mp3"), ("Name", name)]);
+        let status = |len: &str| pairs(&[("lastloadedplaylist", "playlists/FIP.m3u"), ("playlistlength", len)]);
+        assert_eq!(station_name(&radio("Radio FIP"), &status("1")), "Radio FIP");
+        assert_eq!(station_name(&radio("fip-midfi.mp3"), &status("1")), "FIP");
+        assert_eq!(station_name(&radio(""), &status("3")), "radio.example");
+        assert_eq!(station_name(&radio(""), &pairs(&[("lastloadedplaylist", ""), ("playlistlength", "1")])), "radio.example");
+        assert!(is_stream("https://a/b") && !is_stream("Rock/01 http.flac"));
     }
 
     #[test]

@@ -46,7 +46,9 @@ impl TrackInfo {
                 self.time_and_progress(cv, fonts, y, snap.elapsed_s, snap.total_s);
             }
         } else {
-            let mut line = format!("{}. {}", t.track_number, t.title);
+            // A radio has no track number
+            let mut line = if t.track_number.is_empty() { String::new() } else { format!("{}. ", t.track_number) };
+            line += &t.title;
             for part in [&t.artist, &t.album] {
                 if !part.is_empty() {
                     line += &format!(" - {part}");

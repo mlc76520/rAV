@@ -11,10 +11,10 @@ pub const BANDS_SMALL: usize = 7;
 #[derive(Clone)]
 pub struct NowPlaying {
     pub formatted_text: String,
-    pub track_number: String, // queue position + 1 (MPD)
+    pub track_number: String, // queue position + 1 (MPD), empty for a radio
     pub title: String,
     pub artist: String, // empty when unknown
-    pub album: String,  // empty when unknown
+    pub album: String,  // empty when unknown; a radio's station
     pub date: String,   // year, or empty
     pub bitrate: String,
     pub format: String,
