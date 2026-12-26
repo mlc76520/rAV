@@ -11,7 +11,8 @@ Panels: `display = ssd1309` (2x 128x64 mono) or `ssd1322` (2x 240x128
 greyscale) in /etc/rav-audio/visualizer.conf, then restart the service.
 The SSD1322 font, FreePixel.ttf, is not shipped: copy it to
 /usr/local/share/rav-audio/ (DejaVu Sans is used otherwise).
-Holding PLAY 3 s powers the box off (polkit rule 50-rav-audio.rules).
+Holding PLAY 1 s opens the settings menu: network, Bluetooth, restart and
+power off (the last two allowed by the polkit rule 50-rav-audio.rules).
 
 Default output (WirePlumber priorities): an I2S DAC such as a HifiBerry
 when its overlay is enabled, else the onboard headphone jack, then HDMI.

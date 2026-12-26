@@ -6,8 +6,8 @@
 //! queued, and a queued song played. The settings menu shows the network,
 //! switches Bluetooth and its visibility, and restarts or powers off the box
 //! after a confirmation.
-//! Queries run on a worker thread and hand their result back through a
-//! channel, polled each frame. The logic is shared; each panel family
+//! Queries and MPD commands run on a worker thread and hand their result
+//! back through a channel, polled each frame. The logic is shared; each panel family
 //! supplies its Layout.
 
 use super::{Frame, Tier, Viz};
@@ -139,23 +139,23 @@ fn playlist_row(name: String) -> Row {
     Row::new(label, Action::Open(Source::Contents(Collection::Playlist(name))))
 }
 
-/// Runs on the worker thread.
-fn list(mpd: &MpdClient, source: &Source) -> Listing {
+/// Runs on the worker thread. None when MPD did not answer.
+fn list(mpd: &MpdClient, source: &Source) -> Option<Listing> {
     let mut cursor = Some(0);
     let rows = match source {
         Source::Queue => {
-            let (songs, current) = mpd.queue();
+            let (songs, current) = mpd.queue()?;
             cursor = Some(current.unwrap_or(0));
             let mark = |i| if Some(i) == current { "> " } else { "" };
             songs.iter().enumerate().map(|(i, t)| Row::new(format!("{}{}", mark(i), t.title), Action::PlayPos(i))).collect()
         }
-        Source::Artists => mpd.artists().into_iter()
+        Source::Artists => mpd.artists()?.into_iter()
             .map(|a| Row::new(a.clone(), Action::Open(Source::Contents(Collection::Artist(a)))))
             .collect(),
-        Source::Albums => mpd.albums().into_iter()
+        Source::Albums => mpd.albums()?.into_iter()
             .map(|a| Row::new(a.clone(), Action::Open(Source::Contents(Collection::Album(a, None)))))
             .collect(),
-        Source::Playlists => mpd.playlists().into_iter()
+        Source::Playlists => mpd.playlists()?.into_iter()
             .map(playlist_row)
             .collect(),
         Source::Contents(c) => {
@@ -177,12 +177,12 @@ fn list(mpd: &MpdClient, source: &Source) -> Listing {
             };
             // An artist lists their albums, the others their songs
             if let Collection::Artist(artist) = c {
-                rows.extend(mpd.artist_albums(artist).into_iter().map(|a| {
+                rows.extend(mpd.artist_albums(artist)?.into_iter().map(|a| {
                     Row::new(a.clone(), Action::Open(Source::Contents(Collection::Album(a, Some(artist.clone())))))
                 }));
-                return Listing { rows, cursor };
+                return Some(Listing { rows, cursor });
             }
-            rows.extend(mpd.contents(c).into_iter().map(|e| match e {
+            rows.extend(mpd.contents(c)?.into_iter().map(|e| match e {
                 Entry::Dir(d) => Row::new(format!("{}/", mpd::basename(&d)), Action::Open(Source::Contents(Collection::Folder(d)))),
                 Entry::Song(t) => Row::new(track_label(&t), Action::AddFile(t.file)),
                 Entry::Playlist(p) => playlist_row(p),
@@ -231,7 +231,7 @@ fn list(mpd: &MpdClient, source: &Source) -> Listing {
         }
         Source::Confirm(p) => vec![Row::new("No", Action::Back), Row::new("Yes", Action::Power(*p))],
     };
-    Listing { rows, cursor }
+    Some(Listing { rows, cursor })
 }
 
 /// One level of the navigation.
@@ -239,15 +239,19 @@ struct Screen {
     title: String,
     rows: Vec<Row>,
     pos: ListPos,
+    /// Its query failed: shown instead of an empty list.
+    failed: bool,
 }
 
 impl Screen {
     fn new(title: impl Into<String>, rows: Vec<Row>) -> Self {
-        Self { title: title.into(), rows, pos: ListPos::default() }
+        Self { title: title.into(), rows, pos: ListPos::default(), failed: false }
     }
 }
 
 const FEEDBACK_TIME: Duration = Duration::from_millis(1500);
+// A command still running after this long says so on the panel.
+const WAIT_NOTICE: Duration = Duration::from_millis(300);
 
 /// Cursor + scroll offset of a list, keeping the cursor visible.
 #[derive(Default)]
@@ -286,13 +290,16 @@ pub struct PlaylistEditor {
     /// The menu first; the last screen is the one shown.
     screens: Vec<Screen>,
     /// Query filling the last screen; dropped when the user backs out of it.
-    loading: Option<Receiver<Listing>>,
+    loading: Option<Receiver<Option<Listing>>>,
+    /// Command running on the worker: its result, the message shown when it
+    /// worked, and when it started. Input waits for it.
+    acting: Option<(Receiver<bool>, &'static str, Instant)>,
     feedback: Option<(&'static str, Instant)>,
 }
 
 impl PlaylistEditor {
     pub fn new(mpd: Arc<MpdClient>, layout: &'static Layout) -> Self {
-        let mut ed = Self { mpd, layout, screens: Vec::new(), loading: None, feedback: None };
+        let mut ed = Self { mpd, layout, screens: Vec::new(), loading: None, acting: None, feedback: None };
         ed.open_library();
         ed
     }
@@ -320,7 +327,7 @@ impl PlaylistEditor {
     }
 
     /// Runs `job` on the worker; its listing fills the last screen.
-    fn load(&mut self, job: impl FnOnce(&MpdClient) -> Listing + Send + 'static) {
+    fn load(&mut self, job: impl FnOnce(&MpdClient) -> Option<Listing> + Send + 'static) {
         let (tx, rx) = mpsc::channel();
         let mpd = Arc::clone(&self.mpd);
         thread::spawn(move || {
@@ -329,24 +336,49 @@ impl PlaylistEditor {
         self.loading = Some(rx);
     }
 
+    /// Runs the command `job` on the worker, then shows `done` if it
+    /// worked: the render loop never waits on MPD.
+    fn act(&mut self, done: &'static str, job: impl FnOnce(&MpdClient) -> bool + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let mpd = Arc::clone(&self.mpd);
+        thread::spawn(move || {
+            let _ = tx.send(job(&mpd));
+        });
+        self.acting = Some((rx, done, Instant::now()));
+    }
+
     /// Shows the source's list, filled when its query returns.
     fn open(&mut self, source: Source) {
         self.screens.push(Screen::new(source.title(), Vec::new()));
         self.load(move |mpd| list(mpd, &source));
     }
 
-    /// Picks up a finished library query.
+    /// Picks up a finished command or library query.
     fn poll(&mut self) {
+        if let Some((rx, done, _)) = &self.acting {
+            let msg = match rx.try_recv() {
+                Ok(true) => Some(*done),
+                Ok(false) | Err(mpsc::TryRecvError::Disconnected) => Some("Failed !"),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(msg) = msg {
+                self.acting = None;
+                self.set_feedback(msg);
+            }
+        }
         let Some(rx) = &self.loading else { return };
         match rx.try_recv() {
-            Ok(listing) => {
+            Ok(Some(listing)) => {
                 let screen = self.screens.last_mut().expect("menu screen");
                 let cursor = listing.cursor.unwrap_or(screen.pos.cursor);
                 screen.pos = ListPos::at(cursor, listing.rows.len(), self.layout.visible_lines);
                 screen.rows = listing.rows;
                 self.loading = None;
             }
-            Err(mpsc::TryRecvError::Disconnected) => self.loading = None,
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                self.screens.last_mut().expect("menu screen").failed = true;
+                self.loading = None;
+            }
             Err(mpsc::TryRecvError::Empty) => {}
         }
     }
@@ -354,6 +386,7 @@ impl PlaylistEditor {
     fn reset(&mut self, root: Screen) {
         self.screens = vec![root];
         self.loading = None;
+        self.acting = None;
         self.feedback = None;
     }
 
@@ -367,38 +400,26 @@ impl PlaylistEditor {
     }
 
     /// Shows msg for a moment, then goes back to the list.
-    fn set_feedback(&mut self, msg: &'static str) {
+    pub fn set_feedback(&mut self, msg: &'static str) {
         self.feedback = Some((msg, Instant::now()));
     }
 
     fn run(&mut self, action: Action) -> Outcome {
         match action {
             Action::Open(source) => self.open(source),
-            Action::Play(c) => {
-                self.mpd.clear_and_play(&c);
-                self.set_feedback("Play !");
-            }
+            Action::Play(c) => self.act("Play !", move |mpd| mpd.clear_and_play(&c)),
             Action::Add(c) => {
-                self.mpd.add(&c);
-                self.set_feedback(match c {
+                let done = match c {
                     Collection::Album(..) => "Album added !",
                     Collection::Artist(_) => "Artist added !",
                     Collection::Folder(_) => "Folder added !",
                     Collection::Playlist(_) => "Playlist added !",
-                });
+                };
+                self.act(done, move |mpd| mpd.add(&c));
             }
-            Action::PlayPos(pos) => {
-                self.mpd.play_pos(pos);
-                self.set_feedback("Play !");
-            }
-            Action::AddFile(file) => {
-                self.mpd.add_track(&file);
-                self.set_feedback("Track added !");
-            }
-            Action::UpdateDatabase => {
-                self.mpd.update_database();
-                self.set_feedback("Updating...");
-            }
+            Action::PlayPos(pos) => self.act("Play !", move |mpd| mpd.play_pos(pos)),
+            Action::AddFile(file) => self.act("Track added !", move |mpd| mpd.add_track(&file)),
+            Action::UpdateDatabase => self.act("Updating...", |mpd| mpd.update_database()),
             Action::Info => {}
             Action::Back => return self.back(),
             Action::Power(p) => return Outcome::Power(p),
@@ -425,6 +446,9 @@ impl PlaylistEditor {
 
     pub fn handle_input(&mut self, up: bool, down: bool, select: bool, back: bool) -> Outcome {
         self.poll();
+        if self.acting.is_some() {
+            return Outcome::Stay;
+        }
         if self.feedback.is_some() {
             if select || back {
                 self.feedback = None;
@@ -485,17 +509,19 @@ impl PlaylistEditor {
     fn render_browser(&mut self, cv: &mut Canvas, fonts: &Fonts) {
         let l = self.layout;
         cv.clear();
-        if let Some((msg, ts)) = self.feedback {
-            if ts.elapsed() > FEEDBACK_TIME {
-                self.feedback = None;
-            } else {
-                let (x, y, w, h) = l.feedback_box;
-                cv.rect(x, y, w, h, false, 15);
-                let i = l.feedback_inset;
-                cv.rect(x + i, y + i, w - 2 * i, h - 2 * i, false, 15);
-                fonts.draw_centered(cv, cv.width() / 2, l.feedback_baseline, msg, l.size, 15);
-                return;
-            }
+        if self.feedback.is_some_and(|(_, ts)| ts.elapsed() > FEEDBACK_TIME) {
+            self.feedback = None;
+        }
+        // A slow command says it is running; its outcome follows
+        let waiting = self.acting.as_ref().is_some_and(|(_, _, since)| since.elapsed() > WAIT_NOTICE);
+        let boxed = if waiting { Some("Please wait...") } else { self.feedback.map(|(msg, _)| msg) };
+        if let Some(msg) = boxed {
+            let (x, y, w, h) = l.feedback_box;
+            cv.rect(x, y, w, h, false, 15);
+            let i = l.feedback_inset;
+            cv.rect(x + i, y + i, w - 2 * i, h - 2 * i, false, 15);
+            fonts.draw_centered(cv, cv.width() / 2, l.feedback_baseline, msg, l.size, 15);
+            return;
         }
         let screen = self.screens.last().expect("menu screen");
         self.header(cv, fonts, &fonts.truncate(&screen.title, l.row_text_w - 2, l.size));
@@ -506,7 +532,7 @@ impl PlaylistEditor {
             return;
         }
         if screen.rows.is_empty() {
-            message(cv, l.empty_at, "Empty");
+            message(cv, l.empty_at, if screen.failed { "MPD error" } else { "Empty" });
             return;
         }
         let (scroll, cursor) = (screen.pos.scroll, screen.pos.cursor);
@@ -561,5 +587,39 @@ impl Viz for PlaylistEditor {
         self.poll();
         self.render_browser(f.left, f.fonts);
         self.render_info(f.right, f.fonts, snap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_pos_keeps_the_cursor_in_view() {
+        let mut p = ListPos::default();
+        for _ in 0..10 {
+            p.step(false, true, 6, 4);
+        }
+        assert_eq!((p.cursor, p.scroll), (5, 2)); // stops on the last row
+        for _ in 0..4 {
+            p.step(true, false, 6, 4);
+        }
+        assert_eq!((p.cursor, p.scroll), (1, 1));
+        p.step(true, false, 0, 4); // an empty list does not move
+        assert_eq!(p.cursor, 1);
+    }
+
+    #[test]
+    fn list_pos_at_centres_and_clamps() {
+        let at = |row, len| {
+            let p = ListPos::at(row, len, 4);
+            (p.cursor, p.scroll)
+        };
+        assert_eq!(at(0, 20), (0, 0));
+        assert_eq!(at(10, 20), (10, 8));
+        assert_eq!(at(19, 20), (19, 16));
+        assert_eq!(at(50, 20), (19, 16)); // past the end
+        assert_eq!(at(2, 3), (2, 0));     // shorter than the window
+        assert_eq!(at(0, 0), (0, 0));
     }
 }

@@ -34,6 +34,9 @@ const VIZ_LONG: Duration = Duration::from_millis(700);
 const AUTO_CYCLE_IDLE: Duration = Duration::from_secs(30);
 const AUTO_CYCLE_INTERVAL: Duration = Duration::from_secs(600);
 const CRT_DURATION: Duration = Duration::from_millis(400);
+// Asleep, the loop only watches the controls and the audio: often enough not
+// to miss a short press.
+const SLEEP_POLL: Duration = Duration::from_millis(20);
 
 /// Press/release edges and hold time of one button.
 #[derive(Default)]
@@ -240,8 +243,27 @@ impl App {
         self.right.sleep();
         self.led.set(false);
         // systemd stops this service (SIGTERM -> clean exit) before halting.
-        if std::process::Command::new("systemctl").args([verb, "--no-wall"]).spawn().is_err() {
-            println!("{verb} request failed");
+        let asked = std::process::Command::new("systemctl").args([verb, "--no-wall"]).status();
+        if asked.as_ref().is_ok_and(|s| s.success()) {
+            return;
+        }
+        // Refused (polkit rule or polkitd missing...): back to the menu
+        // rather than a dark box that no longer answers.
+        match asked {
+            Ok(status) => println!("{verb} request failed ({status})"),
+            Err(e) => println!("{verb} request failed: {e}"),
+        }
+        self.powering_off = false;
+        if !self.sleeping {
+            self.left.wake();
+            self.right.wake();
+            self.led.set(true);
+        }
+        if let Some(ed) = self.editor.and_then(|e| self.vizs[e].as_editor()) {
+            ed.set_feedback(match p {
+                Power::Restart => "Restart failed !",
+                Power::Off => "Power off failed !",
+            });
         }
     }
 
@@ -251,6 +273,10 @@ impl App {
         let rot_btn = self.rotary.take_press();
         let b = self.buttons.read();
         let now = Instant::now();
+        // MPD's answer to an earlier turn of the knob
+        if let Some(v) = self.mpd.take_new_volume() {
+            self.overlay = Some((v, now));
+        }
         let prev = std::mem::replace(&mut self.prev_buttons, b);
         let fw_pressed = b.fw && !prev.fw;
         let rw_pressed = b.rw && !prev.rw;
@@ -319,10 +345,9 @@ impl App {
             // Phone active -> the phone's own volume (AVRCP absolute volume);
             // otherwise, or while its volume is still unknown, MPD.
             let delta = rot * self.profile.knob_up * 2;
-            let v = self.bt_active().and_then(|bt| bt.adjust_volume(delta))
-                .or_else(|| self.mpd.adjust_volume(delta));
-            if let Some(v) = v {
-                self.overlay = Some((v, now));
+            match self.bt_active().and_then(|bt| bt.adjust_volume(delta)) {
+                Some(v) => self.overlay = Some((v, now)),
+                None => self.mpd.adjust_volume(delta),
             }
         }
         if rot_btn {
@@ -439,7 +464,7 @@ impl App {
                 self.animate_crt(true);
             }
             if self.sleeping {
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(SLEEP_POLL);
                 continue;
             }
 
@@ -476,5 +501,30 @@ impl App {
         self.right.shutdown();
         self.led.set(false);
         println!("Displays powered off");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LONG: Duration = Duration::from_millis(1000);
+
+    #[test]
+    fn short_press_reports_its_duration_on_release() {
+        let (mut b, t0) = (HoldButton::default(), Instant::now());
+        assert_eq!(b.update(true, t0, LONG), (None, false));
+        assert_eq!(b.update(true, t0 + Duration::from_millis(200), LONG), (None, false));
+        assert_eq!(b.update(false, t0 + Duration::from_millis(300), LONG), (Some(Duration::from_millis(300)), false));
+        assert_eq!(b.update(false, t0 + Duration::from_millis(400), LONG), (None, false));
+    }
+
+    #[test]
+    fn long_hold_fires_once_and_swallows_the_release() {
+        let (mut b, t0) = (HoldButton::default(), Instant::now());
+        b.update(true, t0, LONG);
+        assert_eq!(b.update(true, t0 + LONG, LONG), (None, true));
+        assert_eq!(b.update(true, t0 + 2 * LONG, LONG), (None, false));
+        assert_eq!(b.update(false, t0 + 3 * LONG, LONG), (None, false));
     }
 }

@@ -45,17 +45,16 @@ impl Ssd1309 {
         let _ = self.spi.write_all(cmds);
     }
 
-    /// Byte (page * width + x), bit (y % 8).
+    /// Byte (page * width + x), bit (y % 8). No branch per pixel, so that the
+    /// compiler vectorizes it.
     fn pack(cv: &Canvas, out: &mut Vec<u8>) {
         let (w, h) = (cv.width() as usize, cv.height() as usize);
         out.clear();
         out.resize(w * h / 8, 0);
-        for y in 0..h {
-            let (page, bit) = ((y / 8) * w, 1u8 << (y % 8));
-            for (x, &lv) in cv.buf[y * w..(y + 1) * w].iter().enumerate() {
-                if lv >= THRESHOLD {
-                    out[page + x] |= bit;
-                }
+        for (y, row) in cv.buf.chunks_exact(w).enumerate() {
+            let page = (y / 8) * w;
+            for (o, &lv) in out[page..page + w].iter_mut().zip(row) {
+                *o |= ((lv >= THRESHOLD) as u8) << (y % 8);
             }
         }
     }
@@ -81,5 +80,24 @@ impl Panel for Ssd1309 {
 
     fn invalidate(&mut self) {
         self.last = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_sets_one_bit_per_lit_pixel() {
+        let mut cv = Canvas::new(128, 64);
+        cv.pixel(0, 0, 15);
+        cv.pixel(5, 10, THRESHOLD); // page 1, bit 2
+        cv.pixel(6, 10, THRESHOLD - 1); // too dark
+        cv.pixel(127, 63, 15);
+        let mut out = vec![0xFF; 3]; // leftovers of an earlier frame
+        Ssd1309::pack(&cv, &mut out);
+        let mut expected = vec![0u8; 1024];
+        (expected[0], expected[128 + 5], expected[1023]) = (0x01, 0x04, 0x80);
+        assert_eq!(out, expected);
     }
 }

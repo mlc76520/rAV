@@ -173,7 +173,10 @@ pub fn by_name(name: &str) -> Result<&'static Profile> {
 
 /// `display = ...` from the config file, ignoring comments and other keys.
 fn configured_display() -> Option<String> {
-    let text = std::fs::read_to_string(CONFIG_PATH).ok()?;
+    parse_display(&std::fs::read_to_string(CONFIG_PATH).ok()?)
+}
+
+fn parse_display(text: &str) -> Option<String> {
     text.lines()
         .map(|l| l.split('#').next().unwrap_or(""))
         .filter_map(|l| l.split_once('='))
@@ -185,5 +188,19 @@ pub fn load() -> Result<&'static Profile> {
     match std::env::var("RAV_DISPLAY").ok().or_else(configured_display) {
         Some(name) => by_name(&name),
         None => Ok(&SSD1309),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_setting_ignores_comments_and_other_keys() {
+        let conf = "# display = ssd1322\nother = 1\n  display =  SSD1322  # the big one\n";
+        assert_eq!(parse_display(conf).as_deref(), Some("SSD1322"));
+        assert_eq!(parse_display("# nothing set\n"), None);
+        assert_eq!(by_name(" SSD1322 ").unwrap().name, "ssd1322");
+        assert!(by_name("ssd1306").is_err());
     }
 }

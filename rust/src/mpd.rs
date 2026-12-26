@@ -3,7 +3,9 @@
 //! A background thread keeps a connection in `idle player` to publish the
 //! now-playing state; every second it leaves idle (`noidle`) to refresh
 //! bitrate/elapsed. Control commands use short-lived connections so they
-//! never interfere with the idle one.
+//! never interfere with the idle one; those of the library browser report
+//! whether they worked. The buttons and the knob queue theirs to a worker
+//! thread, so the render loop never waits on MPD.
 
 use crate::snapshot::{NowPlaying, Published};
 use anyhow::{Result, anyhow, bail};
@@ -11,6 +13,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -119,6 +122,10 @@ pub enum Entry {
 /// are listed with the stored ones.
 const LIBRARY_PLAYLISTS: &str = "playlists";
 
+/// Library queries and queue changes run on the editor's worker thread, so
+/// they may wait for a large listing or a long playlist.
+const LIBRARY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A group of songs the editor can open, play or queue as a whole.
 #[derive(Clone)]
 pub enum Collection {
@@ -209,12 +216,25 @@ fn parse_entries(pairs: Pairs) -> Vec<Entry> {
     entries
 }
 
+/// A front-panel command for the worker thread.
+enum Job {
+    Run(&'static str),
+    /// Relative volume change, in %.
+    Volume(i32),
+}
+
+/// A press that waited longer than this behind a stalled MPD is dropped
+/// rather than replayed late.
+const JOB_MAX_AGE: Duration = Duration::from_secs(1);
+
 pub struct MpdClient {
     host: String,
     port: u16,
     now_playing: Published,
     running: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
+    jobs: Mutex<Option<Sender<(Job, Instant)>>>,
+    new_volume: Mutex<Option<i32>>, // set by the last volume job
 }
 
 impl MpdClient {
@@ -225,6 +245,8 @@ impl MpdClient {
             now_playing: Published::default(),
             running: AtomicBool::new(false),
             thread: Mutex::new(None),
+            jobs: Mutex::new(None),
+            new_volume: Mutex::new(None),
         })
     }
 
@@ -235,10 +257,17 @@ impl MpdClient {
         let me = Arc::clone(self);
         *self.thread.lock().unwrap() = Some(thread::Builder::new().name("mpd".into())
             .spawn(move || me.thread_loop()).expect("spawn mpd thread"));
+        let (tx, rx) = mpsc::channel();
+        *self.jobs.lock().unwrap() = Some(tx);
+        let me = Arc::clone(self);
+        thread::Builder::new().name("mpd-commands".into())
+            .spawn(move || me.run_jobs(rx)).expect("spawn mpd command thread");
     }
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        // The worker ends by itself: not joined, MPD may be keeping it waiting
+        *self.jobs.lock().unwrap() = None;
         if let Some(t) = self.thread.lock().unwrap().take() {
             let _ = t.join();
         }
@@ -374,40 +403,87 @@ impl MpdClient {
 
     // ---- control (short-lived connections) ----
 
-    fn with_conn<T>(&self, timeout: Duration, f: impl FnOnce(&mut Conn) -> Result<T>) -> Option<T> {
-        let mut c = Conn::connect(&self.host, self.port, timeout).ok()?;
-        f(&mut c).ok()
+    fn with_conn<T>(&self, timeout: Duration, f: impl FnOnce(&mut Conn) -> Result<T>) -> Result<T> {
+        f(&mut Conn::connect(&self.host, self.port, timeout)?)
     }
 
-    fn quick(&self, cmds: &[String]) {
-        self.with_conn(Duration::from_secs(1), |c| {
+    /// For callers that only need to know whether it worked: the reason goes
+    /// to the journal.
+    fn logged<T>(result: Result<T>) -> Option<T> {
+        result.map_err(|e| println!("MPD request failed: {e:#}")).ok()
+    }
+
+    /// Runs `cmds` in order, stopping at the first that fails (false then).
+    fn run_all(&self, timeout: Duration, cmds: &[String]) -> bool {
+        Self::logged(self.with_conn(timeout, |c| {
             for cmd in cmds {
                 c.run(cmd)?;
             }
             Ok(())
-        });
+        }))
+        .is_some()
+    }
+
+    /// Transport commands: short timeout.
+    fn quick(&self, cmd: &str) -> bool {
+        self.run_all(Duration::from_secs(1), &[cmd.into()])
+    }
+
+    /// Worker thread: the front panel's commands, in order.
+    fn run_jobs(&self, rx: Receiver<(Job, Instant)>) {
+        for (job, asked) in rx {
+            if asked.elapsed() > JOB_MAX_AGE {
+                continue;
+            }
+            match job {
+                Job::Run(cmd) => {
+                    self.quick(cmd);
+                }
+                Job::Volume(delta) => {
+                    if let Some(v) = self.change_volume(delta) {
+                        *self.new_volume.lock().unwrap() = Some(v);
+                    }
+                }
+            }
+        }
+    }
+
+    fn queue_job(&self, job: Job) {
+        if let Some(tx) = self.jobs.lock().unwrap().as_ref() {
+            let _ = tx.send((job, Instant::now()));
+        }
     }
 
     pub fn play_pause(&self) {
-        let cmd = if self.current().is_playing { "pause" } else { "play" };
-        self.quick(&[cmd.into()]);
-    }
-
-    /// Idempotent: never starts playback (unlike play_pause's toggle).
-    pub fn pause(&self) {
-        self.quick(&["pause 1".into()]);
+        self.queue_job(Job::Run(if self.current().is_playing { "pause" } else { "play" }));
     }
 
     pub fn next_track(&self) {
-        self.quick(&["next".into()]);
+        self.queue_job(Job::Run("next"));
     }
 
     pub fn prev_track(&self) {
-        self.quick(&["previous".into()]);
+        self.queue_job(Job::Run("previous"));
+    }
+
+    /// The resulting volume comes back through take_new_volume().
+    pub fn adjust_volume(&self, delta: i32) {
+        self.queue_job(Job::Volume(delta));
+    }
+
+    /// Volume reached by the last adjust_volume(), reported once.
+    pub fn take_new_volume(&self) -> Option<i32> {
+        self.new_volume.lock().unwrap().take()
+    }
+
+    /// Idempotent: never starts playback (unlike play_pause's toggle).
+    /// Waits for MPD: called from the Bluetooth thread.
+    pub fn pause(&self) {
+        self.quick("pause 1");
     }
 
     /// status + setvol on one connection; returns the new volume.
-    pub fn adjust_volume(&self, delta: i32) -> Option<i32> {
+    fn change_volume(&self, delta: i32) -> Option<i32> {
         self.with_conn(Duration::from_secs(1), |c| {
             let st = c.run("status")?;
             let vol = get(&st, "volume").and_then(|v| v.parse::<i32>().ok()).ok_or_else(|| anyhow!("no volume"))?;
@@ -415,78 +491,198 @@ impl MpdClient {
             c.run(&format!("setvol {new}"))?;
             Ok(new)
         })
+        .ok()
     }
 
+    // ---- library (called from the editor's worker thread; None or false
+    // when MPD could not be reached or refused) ----
+
     /// Sorted non-empty values of `key` in the response to `cmd`.
-    fn names(&self, cmd: &str, key: &str) -> Vec<String> {
+    fn names(&self, cmd: &str, key: &str) -> Result<Vec<String>> {
         let mut names: Vec<String> = self
-            .with_conn(Duration::from_secs(2), |c| c.run(cmd))
-            .unwrap_or_default()
+            .with_conn(LIBRARY_TIMEOUT, |c| c.run(cmd))?
             .into_iter()
             .filter(|(k, v)| k == key && !v.is_empty())
             .map(|(_, v)| v)
             .collect();
         names.sort();
-        names
+        Ok(names)
     }
 
-    pub fn albums(&self) -> Vec<String> {
-        self.names("list album", "Album")
+    pub fn albums(&self) -> Option<Vec<String>> {
+        Self::logged(self.names("list album", "Album"))
     }
 
-    pub fn artists(&self) -> Vec<String> {
-        self.names("list artist", "Artist")
+    pub fn artists(&self) -> Option<Vec<String>> {
+        Self::logged(self.names("list artist", "Artist"))
     }
 
-    pub fn artist_albums(&self, artist: &str) -> Vec<String> {
-        self.names(&format!("list album artist {}", quote(artist)), "Album")
+    pub fn artist_albums(&self, artist: &str) -> Option<Vec<String>> {
+        Self::logged(self.names(&format!("list album artist {}", quote(artist)), "Album"))
     }
 
     /// Stored playlists, then those of the library's playlists folder (by
-    /// path, which load and listplaylistinfo accept too).
-    pub fn playlists(&self) -> Vec<String> {
-        let mut names = self.names("listplaylists", "playlist");
-        names.extend(self.names(&format!("lsinfo {}", quote(LIBRARY_PLAYLISTS)), "playlist"));
-        names
+    /// path, which load and listplaylistinfo accept too). That folder is
+    /// optional: MPD refuses to list a missing one.
+    pub fn playlists(&self) -> Option<Vec<String>> {
+        let mut names = Self::logged(self.names("listplaylists", "playlist"))?;
+        names.extend(self.names(&format!("lsinfo {}", quote(LIBRARY_PLAYLISTS)), "playlist").unwrap_or_default());
+        Some(names)
     }
 
     /// Rescans music_directory in the background.
-    pub fn update_database(&self) {
-        self.quick(&["update".into()]);
+    pub fn update_database(&self) -> bool {
+        self.run_all(LIBRARY_TIMEOUT, &["update".into()])
     }
 
     /// What `c` contains: songs, plus sub-directories for a folder.
-    pub fn contents(&self, c: &Collection) -> Vec<Entry> {
-        parse_entries(self.with_conn(Duration::from_secs(2), |conn| conn.run(&c.list_cmd())).unwrap_or_default())
+    pub fn contents(&self, c: &Collection) -> Option<Vec<Entry>> {
+        Self::logged(self.with_conn(LIBRARY_TIMEOUT, |conn| conn.run(&c.list_cmd()))).map(parse_entries)
     }
 
     /// The queue, and the position of the current song.
-    pub fn queue(&self) -> (Vec<TrackInfo>, Option<usize>) {
-        self.with_conn(Duration::from_secs(2), |c| {
+    pub fn queue(&self) -> Option<(Vec<TrackInfo>, Option<usize>)> {
+        Self::logged(self.with_conn(LIBRARY_TIMEOUT, |c| {
             let songs = parse_entries(c.run("playlistinfo")?)
                 .into_iter()
                 .filter_map(|e| if let Entry::Song(t) = e { Some(t) } else { None })
                 .collect();
             let st = c.run("status")?;
             Ok((songs, get(&st, "song").and_then(|v| v.parse().ok())))
-        })
-        .unwrap_or_default()
+        }))
     }
 
-    pub fn add(&self, c: &Collection) {
-        self.quick(&[c.add_cmd()]);
+    pub fn add(&self, c: &Collection) -> bool {
+        self.run_all(LIBRARY_TIMEOUT, &[c.add_cmd()])
     }
 
-    pub fn clear_and_play(&self, c: &Collection) {
-        self.quick(&["clear".into(), c.add_cmd(), "play".into()]);
+    /// Replaces the queue with `c` and plays it. `c` is appended first and
+    /// the old songs are removed only once it is there, so a collection that
+    /// cannot be added leaves the queue as it was.
+    pub fn clear_and_play(&self, c: &Collection) -> bool {
+        Self::logged(self.with_conn(LIBRARY_TIMEOUT, |conn| {
+            let length = |conn: &mut Conn| -> Result<usize> {
+                let st = conn.run("status")?;
+                get(&st, "playlistlength").and_then(|v| v.parse().ok()).ok_or_else(|| anyhow!("no queue length"))
+            };
+            let old = length(conn)?;
+            conn.run(&c.add_cmd())?;
+            if length(conn)? <= old {
+                bail!("nothing to play in the collection");
+            }
+            // One command list: no other client sees the queue in between
+            let mut cmds = vec!["command_list_begin".to_string()];
+            if old > 0 {
+                cmds.push(format!("delete 0:{old}"));
+            }
+            cmds.extend(["play 0".to_string(), "command_list_end".to_string()]);
+            conn.run(&cmds.join("\n"))?;
+            Ok(())
+        }))
+        .is_some()
     }
 
     /// Plays the queue from position `pos`.
-    pub fn play_pos(&self, pos: usize) {
-        self.quick(&[format!("play {pos}")]);
+    pub fn play_pos(&self, pos: usize) -> bool {
+        self.run_all(LIBRARY_TIMEOUT, &[format!("play {pos}")])
     }
 
-    pub fn add_track(&self, file: &str) {
-        self.quick(&[format!("add {}", quote(file))]);
+    pub fn add_track(&self, file: &str) -> bool {
+        self.run_all(LIBRARY_TIMEOUT, &[format!("add {}", quote(file))])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(list: &[(&str, &str)]) -> Pairs {
+        list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn quote_escapes_quotes_and_backslashes() {
+        assert_eq!(quote("AC/DC"), "\"AC/DC\"");
+        assert_eq!(quote(r#"12" mix \ dub"#), r#""12\" mix \\ dub""#);
+    }
+
+    #[test]
+    fn decode_keeps_latin1_accents() {
+        assert_eq!(decode("Été".as_bytes()), "Été");
+        assert_eq!(decode(&[0xC9, b't', 0xE9]), "Été");
+    }
+
+    #[test]
+    fn playlist_name_drops_folder_and_known_extensions() {
+        assert_eq!(playlist_name("playlists/FIP Jazz.m3u"), "FIP Jazz");
+        assert_eq!(playlist_name("Radio.PLS"), "Radio");
+        assert_eq!(playlist_name("Best of vol. 2"), "Best of vol. 2");
+        assert_eq!(basename("a/b/c.flac"), "c.flac");
+    }
+
+    #[test]
+    fn parse_entries_attaches_tags_to_their_song() {
+        let entries = parse_entries(pairs(&[
+            ("directory", "Rock/Album"),
+            ("Title", "not a song tag"),
+            ("file", "Rock/01 intro.flac"),
+            ("Title", "Intro"),
+            ("Track", "1/12"),
+            ("file", "Rock/untagged.mp3"),
+            ("playlist", "playlists/radio.m3u"),
+        ]));
+        assert_eq!(entries.len(), 4);
+        assert!(matches!(&entries[0], Entry::Dir(d) if d == "Rock/Album"));
+        assert!(matches!(&entries[1], Entry::Song(t) if t.title == "Intro" && t.track_num == "1"));
+        assert!(matches!(&entries[2], Entry::Song(t) if t.title == "untagged.mp3" && t.track_num.is_empty()));
+        assert!(matches!(&entries[3], Entry::Playlist(p) if p == "playlists/radio.m3u"));
+    }
+
+    /// Buttons and knob against an MPD that is slow to answer.
+    #[test]
+    fn front_panel_commands_do_not_wait_for_mpd() {
+        const STALL: Duration = Duration::from_millis(300);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mpd = MpdClient::new("127.0.0.1", server.local_addr().unwrap().port());
+        let (tx, rx) = mpsc::channel();
+        *mpd.jobs.lock().unwrap() = Some(tx);
+        let me = Arc::clone(&mpd);
+        let worker = thread::spawn(move || me.run_jobs(rx));
+
+        let asked = Instant::now();
+        mpd.next_track();
+        mpd.adjust_volume(4);
+        mpd.queue_job(Job::Run("previous"));
+        // A press from too long ago is dropped
+        let old = Instant::now() - 2 * JOB_MAX_AGE;
+        mpd.jobs.lock().unwrap().as_ref().unwrap().send((Job::Run("play"), old)).unwrap();
+        assert!(asked.elapsed() < STALL / 2, "the caller waited");
+        assert_eq!(mpd.take_new_volume(), None);
+        *mpd.jobs.lock().unwrap() = None; // the worker ends once it is done
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let (mut s, _) = server.accept().unwrap();
+            if seen.is_empty() {
+                thread::sleep(STALL);
+            }
+            s.write_all(b"OK MPD 0.24.0\n").unwrap();
+            for line in BufReader::new(s.try_clone().unwrap()).lines() {
+                let line = line.unwrap();
+                s.write_all(if line == "status" { b"volume: 50\nOK\n" } else { b"OK\n" }).unwrap();
+                seen.push(line);
+            }
+        }
+        worker.join().unwrap();
+        assert_eq!(seen, ["next", "status", "setvol 54", "previous"]);
+        assert_eq!((mpd.take_new_volume(), mpd.take_new_volume()), (Some(54), None));
+    }
+
+    #[test]
+    fn collection_commands() {
+        let album = Collection::Album("Blue".into(), Some("Joni".into()));
+        assert_eq!(album.add_cmd(), r#"findadd album "Blue" artist "Joni""#);
+        assert_eq!(Collection::Folder(String::new()).list_cmd(), "lsinfo");
+        assert_eq!(Collection::Playlist("a.m3u".into()).add_cmd(), r#"load "a.m3u""#);
     }
 }

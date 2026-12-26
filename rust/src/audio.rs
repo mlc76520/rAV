@@ -536,3 +536,47 @@ fn session(shared: &Arc<Shared>, warned: &mut bool) -> Result<(), pw::Error> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::SSD1309;
+
+    fn peak(power: &[f32]) -> usize {
+        (0..power.len()).max_by(|&a, &b| power[a].total_cmp(&power[b])).unwrap()
+    }
+
+    /// The single complex FFT must give back each channel's own spectrum.
+    #[test]
+    fn pair_fft_separates_left_and_right() {
+        let mut audio = Audio::new(&SSD1309);
+        let tone = |bin: usize, i: usize| (2.0 * std::f32::consts::PI * (bin * i) as f32 / FFT_MID as f32).sin();
+        for i in 0..FFT_MID {
+            audio.temp_l[i] = tone(100, i);
+            audio.temp_r[i] = 0.5 * tone(300, i);
+        }
+        audio.pair_fft(1, 0);
+        let (pl, pr) = &audio.power[1];
+        assert_eq!((peak(pl), peak(pr)), (100, 300));
+        assert!(pl[300] < pl[100] * 1e-6 && pr[100] < pr[300] * 1e-6, "channels leak into each other");
+        // Half the amplitude is a quarter of the power
+        assert!((pr[300] / pl[100] - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn copy_window_reads_backwards_from_the_newest_sample_across_the_wrap() {
+        let mut ring = Ring {
+            left: (0..RING_SIZE).map(|i| i as f32).collect(),
+            right: vec![0.0; RING_SIZE],
+            write_pos: 2, // newest sample is index 1, the one before it wrapped
+            last_chunk_time: Instant::now(),
+            last_chunk_frames: 0,
+        };
+        let (mut l, mut r) = ([0.0; 4], [0.0; 4]);
+        Audio::copy_window(&ring, 0, &mut l, &mut r);
+        assert_eq!(l, [(RING_SIZE - 2) as f32, (RING_SIZE - 1) as f32, 0.0, 1.0]);
+        ring.write_pos = 100;
+        Audio::copy_window(&ring, 10, &mut l, &mut r);
+        assert_eq!(l, [86.0, 87.0, 88.0, 89.0]);
+    }
+}

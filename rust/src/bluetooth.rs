@@ -88,6 +88,7 @@ impl Bluetooth {
 
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
+            .sender("org.bluez")?
             .interface("org.freedesktop.DBus.Properties")?
             .member("PropertiesChanged")?
             .build();
